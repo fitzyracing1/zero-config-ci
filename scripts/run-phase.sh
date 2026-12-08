@@ -190,8 +190,13 @@ phase_install() {
     dotnet:*) cmd="dotnet restore" ;;
     go:*)     cmd="go mod download" ;;
     ruby:*)
-      if ! zcc_has bundle; then gem install bundler --no-document >/dev/null 2>&1 || true; fi
-      cmd="bundle install" ;;
+      if ! zcc_has bundle; then
+        gem install --user-install bundler --no-document >/dev/null 2>&1 || true
+        gem_bin="$(ruby -e 'print Gem.user_dir' 2>/dev/null)/bin"
+        [ -d "$gem_bin" ] && zcc_add_path "$gem_bin"
+      fi
+      if ! zcc_has bundle; then zcc_error "ruby: bundler is not available"; return 1; fi
+      cmd="bundle config set --local path vendor/bundle && bundle install" ;;
     swift:*)  cmd="swift package resolve" ;;
   esac
   run_cmd "$lang install" "$cmd"
@@ -330,7 +335,10 @@ find_test() {
       ;;
     php:*)
       if [ -x vendor/bin/phpunit ]; then
-        test_cmd="vendor/bin/phpunit"
+        if [ -f phpunit.xml ] || [ -f phpunit.xml.dist ] || [ -f phpunit.dist.xml ]; then test_cmd="vendor/bin/phpunit"
+        elif [ -d tests ]; then test_cmd="vendor/bin/phpunit tests"
+        elif [ -d test ]; then test_cmd="vendor/bin/phpunit test"
+        else test_cmd="vendor/bin/phpunit"; fi
       elif json_get composer.json "p.scripts && p.scripts.test" >/dev/null; then
         test_cmd="composer test"
       else

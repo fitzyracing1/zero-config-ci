@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace Sample.Tests;
+namespace Sample;
 
 public class AddTests
 {
