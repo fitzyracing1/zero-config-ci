@@ -169,8 +169,20 @@ jobs:
       - name: After fixtures are clean, and fix output matches them
         run: |
           for d in tests/fixtures/permissions/*/after; do
+            # synthetic/after holds files deliberately left for manual review (still `missing`)
+            [ "$(basename "$(dirname "$d")")" = synthetic ] && continue
             bin/harden-permissions check "$d"
           done
+      - name: fix is additive only on real-world regression fixtures
+        run: |
+          rm -rf /tmp/reg && cp -r tests/fixtures/regression /tmp/reg
+          git -C /tmp/reg init -q && git -C /tmp/reg add -A
+          git -C /tmp/reg -c user.name=ci -c user.email=ci@example.com commit -q -m base
+          for d in /tmp/reg/*/; do bin/harden-permissions fix "$d"; done
+          if git -C /tmp/reg diff -U0 | grep -E '^-[^-]' | grep -vE '^-\s*$'; then
+            echo "::error::fix removed lines from a workflow"; exit 1
+          fi
+          git -C /tmp/reg diff --stat
           python3 -m unittest discover -s tests -p 'test_harden.py' -v
       - name: The action's own workflows are least-privilege
         run: bin/harden-permissions check .

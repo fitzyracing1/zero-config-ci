@@ -1,0 +1,41 @@
+name: release-please
+
+# Work lands on main without publishing anything. This keeps one pull request open — "chore:
+# release x.y.z" — holding the next version and its changelog, and refreshes it on every merge.
+# Merging that pull request is the release: it tags the commit and creates the GitHub release.
+#
+# Commit subjects decide the version: `fix:` a patch, `feat:` a minor, `!` or a BREAKING CHANGE
+# footer a major. Subjects that reach no user — docs, chore, ci, test, refactor — open nothing.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    environment: release-merge-check
+    permissions:
+      contents: read # check out the token script
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Issue the release app token
+        id: app
+        env:
+          RELEASE_GATE_APP_ID: ${{ vars.RELEASE_GATE_APP_ID }}
+          RELEASE_GATE_INSTALLATION_ID: ${{ vars.RELEASE_GATE_INSTALLATION_ID }}
+          RELEASE_GATE_PRIVATE_KEY: ${{ secrets.RELEASE_GATE_PRIVATE_KEY }}
+        run: bash .github/release-merge-gate.sh release-token
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          # The release app's token, not GITHUB_TOKEN: a pull request GITHUB_TOKEN opens triggers
+          # no workflows, so the release pull request would carry none of the checks main
+          # requires. The app opens it as its own bot, so a releaser can approve it, and
+          # "Actions may create pull requests" stays switched off.
+          token: ${{ steps.app.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

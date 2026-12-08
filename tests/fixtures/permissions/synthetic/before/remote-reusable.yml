@@ -1,0 +1,9 @@
+name: Release
+on:
+  push:
+    branches: [main]
+
+jobs:
+  release:
+    uses: some-org/shared/.github/workflows/npm-release.yml@main
+    secrets: inherit

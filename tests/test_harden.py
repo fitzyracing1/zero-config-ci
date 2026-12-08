@@ -51,9 +51,11 @@ class UpstreamBeforeAfter(unittest.TestCase):
                 self.assertIn("[missing]", r.stdout)
 
     def test_after_versions_pass_check(self):
+        # `synthetic` is skipped here: it includes files the fixer deliberately leaves alone
+        # (manual review), which still have a `missing` finding. It has its own tests.
         for name in os.listdir(FIX):
             after = os.path.join(FIX, name, "after")
-            if not os.path.isdir(after):
+            if not os.path.isdir(after) or name == "synthetic":
                 continue
             with self.subTest(name=name):
                 r = run("check", after)
@@ -106,7 +108,159 @@ class UpstreamBeforeAfter(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(snapshot, again)
                 r = run("check", fixed)
-                self.assertEqual(r.returncode, 0, r.stdout)
+                if name == "synthetic":
+                    # files left for manual review keep their `missing` finding; nothing else may
+                    self.assertEqual(sorted(l.split(":")[0].split("/")[-1] for l in r.stdout.splitlines() if "[missing]" in l),
+                                     ["remote-reusable.yml", "token-ambiguous.yml"])
+                else:
+                    self.assertEqual(r.returncode, 0, r.stdout)
+
+
+REG = os.path.join(ROOT, "tests", "fixtures", "regression")
+
+
+def removed_lines(before, after):
+    import difflib
+    out = []
+    for l in difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="", n=0):
+        if l.startswith("-") and not l.startswith("---") and l[1:].strip():
+            out.append(l)
+    return out
+
+
+class AdditiveOnly(unittest.TestCase):
+    """fix/diff may only ADD permissions. Cases come from real upstream workflows scanned in
+    cnpm/cnpmcore, moveit/moveit2, prometheus-operator, orwa-mahmoud/adapttable and nightshift."""
+
+    def fixed(self, path):
+        text = read(path)
+        new, notes = hp.fix(text, path)
+        return text, new, notes
+
+    def all_fixture_files(self):
+        for base in (REG, FIX):
+            for dirpath, _, files in os.walk(base):
+                for f in files:
+                    if f.endswith((".yml", ".yaml")):
+                        yield os.path.join(dirpath, f)
+
+    def test_no_fixture_ever_loses_a_line(self):
+        n = 0
+        for path in self.all_fixture_files():
+            text, new, _ = self.fixed(path)
+            with self.subTest(path=os.path.relpath(path, ROOT)):
+                self.assertEqual(removed_lines(text, new), [])
+            n += 1
+        self.assertGreater(n, 40)
+
+    def test_fix_is_noop_when_permissions_already_declared(self):
+        cases = [
+            "cnpmcore/.github/workflows/release-image.yml",       # job packages: write
+            "cnpmcore/.github/workflows/release.yml",             # top-level writes + reusable call
+            "prometheus-operator/.github/workflows/publish.yaml" if False else None,
+            "prometheus-operator/.github/workflows/automerge-dependabot.yaml",  # contents/pull-requests write
+            "adapttable/.github/workflows/release.yml",           # permissions: {} + job write/id-token
+            "adapttable/.github/workflows/release-merge-gate.yml",
+            "adapttable/.github/workflows/review.yml",
+            "nightshift/.github/workflows/ci.yaml",               # extra read scopes
+            "nightshift/.github/workflows/release-merge-gate.yaml",
+            "nightshift/.github/workflows/hol-plugin-scanner.yml",
+            "nightshift/.github/workflows/release-please.yaml",   # permissions: {}
+        ]
+        for c in filter(None, cases):
+            path = os.path.join(REG, c)
+            text, new, notes = self.fixed(path)
+            with self.subTest(case=c):
+                self.assertEqual(new, text)
+
+    def test_cnpmcore_release_keeps_write_scopes_and_id_token(self):
+        text, new, _ = self.fixed(os.path.join(REG, "cnpmcore/.github/workflows/release.yml"))
+        for scope in ("contents: write", "deployments: write", "issues: write", "pull-requests: write", "id-token: write"):
+            self.assertIn(scope, new)
+        text, new, _ = self.fixed(os.path.join(REG, "cnpmcore/.github/workflows/release-image.yml"))
+        self.assertIn("packages: write", new)
+        self.assertIn("id-token: write", new)
+
+    def test_adapttable_empty_permissions_left_alone(self):
+        for f in ("release.yml", "review.yml"):
+            text, new, _ = self.fixed(os.path.join(REG, "adapttable/.github/workflows", f))
+            self.assertIn("permissions: {}", new)
+        text, new, _ = self.fixed(os.path.join(REG, "adapttable/.github/workflows/release.yml"))
+        self.assertIn("contents: write", new)
+        self.assertIn("id-token: write", new)
+
+    def test_nightshift_reports_nothing_and_changes_nothing(self):
+        for f in os.listdir(os.path.join(REG, "nightshift/.github/workflows")):
+            path = os.path.join(REG, "nightshift/.github/workflows", f)
+            text, new, _ = self.fixed(path)
+            findings, _, _ = hp.analyze(f, text)
+            self.assertEqual([x for x in findings if x.severity == "finding"], [], f)
+            self.assertEqual(new, text, f)
+
+    def test_moveit2_docker_gets_only_top_level_read(self):
+        text, new, notes = self.fixed(os.path.join(REG, "moveit2/.github/workflows/docker.yaml"))
+        self.assertEqual(notes, [])
+        self.assertEqual(removed_lines(text, new), [])
+        self.assertEqual(new.count("packages: write"), text.count("packages: write"))
+        added = [l for l in new.splitlines() if l not in text.splitlines()]
+        self.assertEqual([l.strip() for l in added if l.strip()], ["permissions:", "contents: read"])
+
+    def test_prometheus_publish_keeps_id_token_and_packages_write(self):
+        text, new, _ = self.fixed(os.path.join(REG, "prometheus-operator/.github/workflows/publish.yaml"))
+        self.assertIn("id-token: write", new)
+        self.assertIn("packages: write", new)
+        self.assertEqual(removed_lines(text, new), [])
+        self.assertTrue(new.startswith(text.split("jobs:")[0].rstrip("\n") + "\n\npermissions:\n  contents: read\n") or "permissions:\n  contents: read\n\njobs:" in new)
+
+    def test_prometheus_release_upload_gets_job_level_write(self):
+        text, new, _ = self.fixed(os.path.join(REG, "prometheus-operator/.github/workflows/release.yaml"))
+        self.assertIn("permissions:\n  contents: read\n\njobs:", new)
+        self.assertIn("    permissions:\n      contents: write\n", new)
+        self.assertEqual(removed_lines(text, new), [])
+
+    def test_manual_review_instead_of_guessing(self):
+        for name, needle in (("remote-reusable.yml", "reusable workflow"), ("token-ambiguous.yml", "GITHUB_TOKEN")):
+            path = os.path.join(FIX, "synthetic", "before", name)
+            text, new, notes = self.fixed(path)
+            self.assertEqual(new, text, name)
+            self.assertTrue(notes and needle in notes[0], name)
+
+    def test_cli_reports_skip_and_writes_nothing_for_skipped(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        wf = os.path.join(tmp, ".github", "workflows")
+        os.makedirs(wf)
+        shutil.copy(os.path.join(FIX, "synthetic", "before", "remote-reusable.yml"), wf)
+        r = run("fix", tmp)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("skipped", r.stdout)
+        self.assertEqual(read(os.path.join(wf, "remote-reusable.yml")), read(os.path.join(FIX, "synthetic", "before", "remote-reusable.yml")))
+
+    def test_local_reusable_callee_with_writes_blocks_top_level_add(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        wf = os.path.join(tmp, ".github", "workflows")
+        os.makedirs(wf)
+        with open(os.path.join(wf, "callee.yml"), "w") as fh:
+            fh.write("on: workflow_call\njobs:\n  c:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo\n")
+        caller = os.path.join(wf, "caller.yml")
+        with open(caller, "w") as fh:
+            fh.write("on: push\njobs:\n  call:\n    uses: ./.github/workflows/callee.yml\n")
+        text, new, notes = self.fixed(caller)
+        self.assertEqual(new, text)
+        self.assertIn("write", notes[0])
+
+    def test_advisories_do_not_fail_check_unless_strict(self):
+        path = os.path.join(FIX, "synthetic", "before", "release.yml")  # permissions: write-all
+        r = run("check", path)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("[write-all]", r.stdout)
+        self.assertEqual(run("check", path, "--strict").returncode, 1)
+
+    def test_missing_top_level_is_still_a_finding(self):
+        r = run("check", os.path.join(FIX, "synthetic", "before", "remote-reusable.yml"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("[missing]", r.stdout)
 
 
 class ScannerRules(unittest.TestCase):
