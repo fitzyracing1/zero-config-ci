@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: actionlint + shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint -color
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh bin/* tests/*.sh .github/scripts/*.sh
+
+  unit:
+    name: Unit tests (detect + permissions hardening)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: detect.sh
+        run: bash tests/test_detect.sh
+      - name: harden-permissions
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+  languages:
+    name: ${{ matrix.name }} (${{ matrix.expect }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: node, dir: samples/node, expect: pass }
+          - { name: node, dir: samples/node-fail, expect: fail }
+          - { name: python, dir: samples/python, expect: pass }
+          - { name: python, dir: samples/python-fail, expect: fail }
+          - { name: java-maven, dir: samples/java-maven, expect: pass }
+          - { name: java-maven, dir: samples/java-maven-fail, expect: fail }
+          - { name: java-gradle, dir: samples/java-gradle, expect: pass }
+          - { name: java-gradle, dir: samples/java-gradle-fail, expect: fail }
+          - { name: java-sbt, dir: samples/java-sbt, expect: pass }
+          - { name: java-sbt, dir: samples/java-sbt-fail, expect: fail }
+          - { name: php, dir: samples/php, expect: pass }
+          - { name: php, dir: samples/php-fail, expect: fail }
+          - { name: dotnet, dir: samples/dotnet, expect: pass }
+          - { name: dotnet, dir: samples/dotnet-fail, expect: fail }
+          - { name: go, dir: samples/go, expect: pass }
+          - { name: go, dir: samples/go-fail, expect: fail }
+          - { name: ruby, dir: samples/ruby, expect: pass }
+          - { name: ruby, dir: samples/ruby-fail, expect: fail }
+          - { name: swift, dir: samples/swift, expect: pass }
+          - { name: swift, dir: samples/swift-fail, expect: fail }
+          - { name: polyglot, dir: samples/polyglot, expect: pass }
+          - { name: node-lint, dir: samples/node-lint, expect: pass }
+          - { name: node-lint-fail, dir: samples/node-lint-fail, expect: fail }
+          - { name: python-ruff, dir: samples/python-ruff, expect: pass }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run zero-config-ci on ${{ matrix.dir }}
+        id: zcc
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ matrix.dir }}
+      - name: Assert the action ${{ matrix.expect }}ed
+        env:
+          OUTCOME: ${{ steps.zcc.outcome }}
+          EXPECT: ${{ matrix.expect }}
+          RESULT: ${{ steps.zcc.outputs.result }}
+          DETECTED: ${{ steps.zcc.outputs.detected-languages }}
+        run: |
+          echo "outcome=$OUTCOME result=$RESULT detected=$DETECTED"
+          if [ "$EXPECT" = pass ]; then want=success; else want=failure; fi
+          if [ "$OUTCOME" != "$want" ]; then
+            echo "::error::expected the action to report $EXPECT, but the step outcome was $OUTCOME"
+            exit 1
+          fi
+          if [ "$EXPECT" = pass ] && [ "$RESULT" != pass ]; then
+            echo "::error::expected output result=pass, got '$RESULT'"
+            exit 1
+          fi
+          if [ "$EXPECT" = fail ] && [ "$RESULT" != fail ]; then
+            echo "::error::expected output result=fail, got '$RESULT'"
+            exit 1
+          fi
+
+  upstream:
+    name: Upstream PayPal/NASA CI pattern as one-line uses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # paypal/skipto #137: Node, npm install, test
+      - uses: ./
+        with:
+          working-directory: samples/node
+      # paypal/Payouts-Python-SDK #13: Python, pip install, compile/test
+      - uses: ./
+        with:
+          working-directory: samples/python
+      # paypal/Payouts-PHP-SDK #28: PHP composer, php -l, phpunit
+      - uses: ./
+        with:
+          working-directory: samples/php
+      # paypal/squbs #763: sbt
+      - uses: ./
+        with:
+          working-directory: samples/java-sbt
+      # nasa/ncompare #377: Python with uv + ruff + pytest
+      - uses: ./
+        with:
+          working-directory: samples/python-ruff
+
+  harden:
+    name: Permissions hardening via action input
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Start from a repo whose workflows have no permissions
+        run: |
+          rm -rf .github/workflows
+          mkdir -p .github/workflows
+          cp tests/fixtures/permissions/paypal_Payouts-PHP-SDK_28/before/.github/workflows/ci.yml .github/workflows/ci.yml
+      - name: harden off (default) does not scan
+        uses: ./
+        with:
+          working-directory: samples/node
+      - name: harden check on a workflow without permissions
+        id: bad
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: samples/node
+          harden: check
+      - name: Assert it failed with a missing-permissions finding
+        env:
+          OUTCOME: ${{ steps.bad.outcome }}
+        run: |
+          if [ "$OUTCOME" != failure ]; then
+            echo "::error::expected harden: check to fail, outcome=$OUTCOME"
+            exit 1
+          fi
+      - name: Apply the local fix and re-run the check
+        run: bin/harden-permissions fix .
+      - name: harden check passes after the fix
+        uses: ./
+        with:
+          working-directory: samples/node
+          harden: check
+
+  harden-fixtures:
+    name: Harden CLI on upstream fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Before fixtures are flagged
+        run: |
+          rc=0
+          for d in tests/fixtures/permissions/*/before; do
+            if bin/harden-permissions check "$d"; then echo "::error::$d should have findings"; rc=1; fi
+          done
+          exit $rc
+      - name: After fixtures are clean, and fix output matches them
+        run: |
+          for d in tests/fixtures/permissions/*/after; do
+            bin/harden-permissions check "$d"
+          done
+          python3 -m unittest discover -s tests -p 'test_harden.py' -v
+      - name: The action's own workflows are least-privilege
+        run: bin/harden-permissions check .
+
+  fakegreen:
+    name: fakegreen path
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build a fixture repo with a faked-green commit
+        run: bash .github/scripts/make-fakegreen-fixture.sh "$RUNNER_TEMP/fg-fixture"
+      - name: fakegreen on the honest commit passes
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/fg-fixture
+          fakegreen: 'true'
+          fakegreen-args: --base HEAD -C ${{ runner.temp }}/fg-fixture
+      - name: Add the faked-green commit
+        working-directory: ${{ runner.temp }}/fg-fixture
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/make-fakegreen-fixture.sh" . fake
+      - name: fakegreen on the faked commit fails
+        id: fg
+        continue-on-error: true
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/fg-fixture
+          fakegreen: 'true'
+          fakegreen-args: --base HEAD~1 -C ${{ runner.temp }}/fg-fixture
+      - name: Assert fakegreen caught it
+        env:
+          OUTCOME: ${{ steps.fg.outcome }}
+        run: |
+          if [ "$OUTCOME" != failure ]; then
+            echo "::error::expected fakegreen to fail on the faked-green commit, outcome=$OUTCOME"
+            exit 1
+          fi

@@ -1,0 +1,10 @@
+.zcc-venv/
+.venv/
+node_modules/
+vendor/
+obj/
+target/
+.build/
+.gradle/
+.bsp/
+*.user

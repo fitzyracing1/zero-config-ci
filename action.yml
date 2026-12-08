@@ -1,0 +1,204 @@
+name: zero-config-ci
+description: "Detect your project's language and run install, lint and tests on GitHub Actions with one line."
+author: Joshua Almeida
+branding:
+  icon: check-circle
+  color: green
+
+inputs:
+  languages:
+    description: "Comma-separated languages to run, or 'auto' to detect (node, python, java, php, dotnet, go, ruby, swift)."
+    required: false
+    default: auto
+  steps:
+    description: "Which phases to run: install, lint, test (comma-separated)."
+    required: false
+    default: install,lint,test
+  working-directory:
+    description: Directory to detect and run in (for monorepos).
+    required: false
+    default: '.'
+  node-version:
+    description: Node version for Node projects. Empty = read .nvmrc / .node-version / package.json engines, else the runner default.
+    required: false
+    default: ''
+  python-version:
+    description: Python version for Python projects. Empty = read .python-version, else the runner default.
+    required: false
+    default: ''
+  java-version:
+    description: Java version for Java/Scala projects (from the runner's preinstalled JDKs).
+    required: false
+    default: '17'
+  install-command:
+    description: Override the install command (skips auto-detection of the package manager). 'skip' disables install.
+    required: false
+    default: ''
+  lint-command:
+    description: Override the lint command. 'skip' disables lint.
+    required: false
+    default: ''
+  test-command:
+    description: Override the test command. 'skip' disables tests.
+    required: false
+    default: ''
+  fail-on-no-tests:
+    description: Fail if no tests are found for a detected language (true/false).
+    required: false
+    default: 'false'
+  fakegreen:
+    description: "Run fakegreen to catch faked green builds (true/false). Needs a full-history checkout (fetch-depth: 0)."
+    required: false
+    default: 'false'
+  fakegreen-fail-on:
+    description: Minimum fakegreen severity that fails the step (high, medium, low, none).
+    required: false
+    default: high
+  fakegreen-args:
+    description: Extra arguments passed to fakegreen (e.g. --min-severity medium).
+    required: false
+    default: ''
+  harden:
+    description: "Permissions hardening: 'off' (default) or 'check' to scan .github/workflows for missing or overly broad permissions and fail with annotations."
+    required: false
+    default: 'off'
+
+outputs:
+  detected-languages:
+    description: Languages detected in working-directory (comma-separated).
+    value: ${{ steps.detect.outputs.detected-languages }}
+  result:
+    description: pass or fail.
+    value: ${{ steps.summary.outputs.result }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      id: validate
+      shell: bash
+      env:
+        ZCC_STEPS: ${{ inputs.steps }}
+        ZCC_HARDEN: ${{ inputs.harden }}
+        ZCC_FAKEGREEN: ${{ inputs.fakegreen }}
+      run: |
+        set -uo pipefail
+        state="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zero-config-ci"
+        rm -rf "$state"
+        mkdir -p "$state"
+        rc=0
+        steps="$(printf '%s' "$ZCC_STEPS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        IFS=',' read -r -a parts <<< "$steps"
+        for p in "${parts[@]}"; do
+          [ -z "$p" ] && continue
+          case "$p" in install|lint|test) ;; *) echo "::error::Unknown phase '$p' in steps input (use install, lint, test)."; rc=1;; esac
+        done
+        case "$(printf '%s' "$steps" | tr ',' '\n')" in *install*) echo "run-install=true" >> "$GITHUB_OUTPUT";; *) echo "run-install=false" >> "$GITHUB_OUTPUT";; esac
+        case "$(printf '%s' "$steps" | tr ',' '\n')" in *lint*) echo "run-lint=true" >> "$GITHUB_OUTPUT";; *) echo "run-lint=false" >> "$GITHUB_OUTPUT";; esac
+        case "$(printf '%s' "$steps" | tr ',' '\n')" in *test*) echo "run-test=true" >> "$GITHUB_OUTPUT";; *) echo "run-test=false" >> "$GITHUB_OUTPUT";; esac
+        harden="$(printf '%s' "$ZCC_HARDEN" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        case "$harden" in off|false|'') ;; check) ;; *) echo "::error::Unknown harden value '$ZCC_HARDEN' (use off or check)."; rc=1;; esac
+        exit "$rc"
+
+    - name: Detect languages
+      id: detect
+      shell: bash
+      env:
+        ZCC_LANGS: ${{ inputs.languages }}
+        ZCC_DIR: ${{ inputs.working-directory }}
+      run: bash "${{ github.action_path }}/scripts/detect.sh"
+
+    - name: Set up toolchains
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ZCC_NODE_VERSION: ${{ inputs.node-version }}
+        ZCC_PYTHON_VERSION: ${{ inputs.python-version }}
+        ZCC_JAVA_VERSION: ${{ inputs.java-version }}
+      run: |
+        set -uo pipefail
+        state="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zero-config-ci"
+        tasks="$state/tasks"
+        [ -f "$tasks" ] || exit 0
+        if cut -f1 "$tasks" | grep -qx node; then bash "${{ github.action_path }}/scripts/toolchain.sh" node "$ZCC_NODE_VERSION"; fi
+        if cut -f1 "$tasks" | grep -qx python; then bash "${{ github.action_path }}/scripts/toolchain.sh" python "$ZCC_PYTHON_VERSION"; fi
+        if cut -f1 "$tasks" | grep -qx java; then bash "${{ github.action_path }}/scripts/toolchain.sh" java "$ZCC_JAVA_VERSION"; fi
+        exit 0
+
+    - name: Install
+      id: install
+      if: steps.validate.outputs.run-install == 'true'
+      shell: bash
+      env:
+        ZCC_INSTALL: ${{ inputs.install-command }}
+      run: bash "${{ github.action_path }}/scripts/run-phase.sh" install
+
+    - name: Lint
+      id: lint
+      if: ${{ !cancelled() && steps.validate.outcome == 'success' && steps.detect.outcome == 'success' && steps.validate.outputs.run-lint == 'true' }}
+      shell: bash
+      env:
+        ZCC_LINT: ${{ inputs.lint-command }}
+      run: bash "${{ github.action_path }}/scripts/run-phase.sh" lint
+
+    - name: Test
+      id: test
+      if: ${{ !cancelled() && steps.validate.outcome == 'success' && steps.detect.outcome == 'success' && steps.install.outcome != 'failure' && steps.validate.outputs.run-test == 'true' }}
+      shell: bash
+      env:
+        ZCC_TEST: ${{ inputs.test-command }}
+        ZCC_FAIL_NO_TESTS: ${{ inputs.fail-on-no-tests }}
+      run: bash "${{ github.action_path }}/scripts/run-phase.sh" test
+
+    - name: Permissions hardening (check)
+      id: harden
+      if: ${{ !cancelled() && inputs.harden == 'check' }}
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        set -uo pipefail
+        state="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zero-config-ci"
+        if python3 "${{ github.action_path }}/scripts/harden_permissions.py" check . --github; then
+          echo "pass" > "$state/harden-result"
+        else
+          echo "fail" > "$state/harden-result"
+          exit 1
+        fi
+
+    - name: Check git history for fakegreen
+      if: ${{ !cancelled() && inputs.fakegreen == 'true' }}
+      shell: bash
+      env:
+        ZCC_FAKEGREEN: ${{ inputs.fakegreen }}
+      run: bash "${{ github.action_path }}/scripts/preflight.sh"
+
+    - name: fakegreen (optional)
+      id: fakegreen
+      if: ${{ !cancelled() && inputs.fakegreen == 'true' }}
+      uses: fitzyracing1/fakegreen@v1
+      with:
+        fail-on: ${{ inputs.fakegreen-fail-on }}
+        args: ${{ inputs.fakegreen-args }}
+
+    - name: Summary
+      id: summary
+      if: ${{ always() }}
+      shell: bash
+      env:
+        ZCC_FAKEGREEN: ${{ inputs.fakegreen }}
+        FG_OUTCOME: ${{ steps.fakegreen.outcome }}
+        HARDEN_OUTCOME: ${{ steps.harden.outcome }}
+        INSTALL_OUTCOME: ${{ steps.install.outcome }}
+        LINT_OUTCOME: ${{ steps.lint.outcome }}
+        TEST_OUTCOME: ${{ steps.test.outcome }}
+        DETECT_OUTCOME: ${{ steps.detect.outcome }}
+        VALIDATE_OUTCOME: ${{ steps.validate.outcome }}
+      run: |
+        set -uo pipefail
+        state="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zero-config-ci"
+        export ZCC_HARDEN_RESULT="$(cat "$state/harden-result" 2>/dev/null || true)"
+        export ZCC_FAKEGREEN_RESULT="$FG_OUTCOME"
+        for o in "$INSTALL_OUTCOME" "$LINT_OUTCOME" "$TEST_OUTCOME" "$HARDEN_OUTCOME" "$FG_OUTCOME" "$DETECT_OUTCOME" "$VALIDATE_OUTCOME"; do
+          if [ "$o" = failure ]; then export ZCC_EXTRA_RESULT=fail; fi
+        done
+        bash "${{ github.action_path }}/scripts/summary.sh"
