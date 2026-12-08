@@ -106,17 +106,20 @@ Supported runners: Linux (GitHub-hosted `ubuntu-latest`, which includes Swift). 
 Joshua's NASA and PayPal CI pull requests added least-privilege `permissions:` blocks by hand. This repo turns that into a tool.
 
 **What it reports**
-- `missing`: no top-level `permissions:` (the `GITHUB_TOKEN` falls back to the repo/org default, which may be read/write).
-- `write-all` / `read-all`: every scope granted.
-- `broad-write`: a `write` scope that no step in that workflow/job clearly needs.
+- Finding (fails the check): `missing`, no top-level `permissions:` (the `GITHUB_TOKEN` falls back to the repo/org default, which may be read/write).
+- Advisories (reported, never fail the check unless `--strict`, never rewritten by `fix`):
+  - `write-all` / `read-all`: every scope granted.
+  - `broad-write`: a `write` scope that no step in that workflow/job is recognised as needing. Recognition is heuristic, so verify by hand before narrowing.
 
 **What the fix does**
-- Adds a top-level `permissions: contents: read`.
-- Adds per-job write scopes only where a job's steps clearly need them, for example:
-  - releases / `git push` / auto-commit → `contents: write`
+`diff` and `fix` only **add** missing permissions. They never remove or narrow anything a workflow already declares:
+- Existing `permissions:` blocks are never touched: not `write-all`, not `permissions: {}`, not write scopes (`id-token`, `packages`, `contents`, …), not extra read scopes, at the top level or in a job. Jobs that call a reusable workflow are never touched.
+- When the top-level block is missing, it adds `permissions: contents: read`, plus a job-level block for jobs without their own that clearly need write, for example:
+  - releases / release asset uploads / `git push` / auto-commit / `gh pr merge` → `contents: write`
   - `actions/deploy-pages` → `pages: write`, `id-token: write`
   - PR comment actions / `gh pr comment` → `pull-requests: write`
   - `github/codeql-action/analyze` → `security-events: write`
+- **Skips the file and says so** ("needs manual review, not changed") when a top-level `contents: read` could narrow a job it can't analyse (a job without its own block that calls a remote reusable workflow, or uses `GITHUB_TOKEN` / `gh` in a way it can't classify).
 - Edits are text-based, so comments and formatting are kept. It's idempotent: running it twice changes nothing the second time.
 
 **In the action:** `harden: check` reports findings as annotations and fails the job. Default is `off`. The action never edits files.
@@ -131,9 +134,9 @@ cd your-repo
 ../zero-config-ci/bin/harden-permissions fix     # write the fix locally, then review with git diff
 ```
 
-Other CLI flags: `--json`, `--github` (annotations), `--warn-only`.
+Other CLI flags: `--json`, `--github` (annotations), `--warn-only`, `--strict` (advisories also fail).
 
-The tests use the workflows from the NASA hardening PRs (ncompare #377, meza #78, bplib #268) and PayPal CI PRs as before/after fixtures. One difference: for meza's `generate-sbom.yml`, the PR set `contents: write` at the top level; the fixer keeps the top level at `contents: read` and grants `contents: write` only on the job that runs `git push`.
+The tests use the workflows from the NASA hardening PRs (ncompare #377, meza #78, bplib #268) and PayPal CI PRs as before/after fixtures, plus real-world regression fixtures (`tests/fixtures/regression/`: cnpmcore, moveit2, prometheus-operator, adapttable, nightshift) proving `fix` never removes a scope. One difference: for meza's `generate-sbom.yml`, the PR set `contents: write` at the top level; the fixer keeps the top level at `contents: read` and grants `contents: write` only on the job that runs `git push`.
 
 ## Permissions
 

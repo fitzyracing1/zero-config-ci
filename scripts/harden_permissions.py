@@ -8,8 +8,15 @@ need them (releases, Pages deploys, PR comments, CodeQL uploads, commits).
 
 Modes
   check  report findings (exit 1 if any), with GitHub annotations when run in Actions
-  diff   print a unified diff of the proposed least-privilege fix
+  diff   print a unified diff of the proposed fix
   fix    write the proposed fix to the local workflow files
+
+The fix is additive only: it adds a missing top-level `permissions: contents: read`
+(and per-job write scopes where a job clearly needs them). It never removes or narrows
+anything a workflow already declares (write scopes, id-token, `permissions: {}`,
+read scopes, write-all) and never touches jobs that call reusable workflows. When
+adding the block could narrow a job it cannot analyse, the file is skipped and reported
+as needing manual review. Over-broad existing scopes are reported as advisories.
 
 This tool only reads and (in fix mode) edits local files. It never runs git,
 never pushes and never opens pull requests.
@@ -33,6 +40,8 @@ SCOPES = {
     "pages", "pull-requests", "repository-projects", "security-events", "statuses",
 }
 LEVELS = {"none": 0, "read": 1, "write": 2}
+ADVISORY_CODES = {"write-all", "read-all", "broad-write"}
+TOKEN_RE = re.compile(r"GITHUB_TOKEN|github\.token|\bGH_TOKEN\b|\bgh\s+(api|pr|issue|release|run|workflow)\b")
 
 # (regex, {scope: level}, why). Matched against each step's `uses:` and `run:` text.
 SIGNALS: list[tuple[re.Pattern, dict[str, str], str]] = [
@@ -44,6 +53,10 @@ SIGNALS: list[tuple[re.Pattern, dict[str, str], str]] = [
      {"contents": "write"}, "commits changes back to the repo"),
     (re.compile(r"peter-evans/create-pull-request", re.I),
      {"contents": "write", "pull-requests": "write"}, "opens a pull request"),
+    (re.compile(r"svenstaro/upload-release-action|actions/upload-release-asset|AButler/upload-release-assets|shogo82148/actions-upload-release-asset", re.I),
+     {"contents": "write"}, "uploads release assets"),
+    (re.compile(r"\bgh\s+pr\s+merge\b"), {"contents": "write", "pull-requests": "write"}, "merges pull requests (gh pr merge)"),
+    (re.compile(r"sigstore/cosign-installer|\bcosign\s+sign\b|pypa/gh-action-pypi-publish", re.I), {"id-token": "write"}, "signs or publishes with OIDC"),
     (re.compile(r"actions/deploy-pages", re.I), {"pages": "write", "id-token": "write"}, "deploys GitHub Pages"),
     (re.compile(r"github/codeql-action/(analyze|upload-sarif)", re.I), {"security-events": "write"}, "uploads code scanning results"),
     (re.compile(r"(peter-evans/create-or-update-comment|marocchino/sticky-pull-request-comment|thollander/actions-comment-pull-request)", re.I),
@@ -81,6 +94,7 @@ class Job:
     perms: Perms
     text: str
     uses_reusable: bool = False
+    uses_value: str = ""
 
 
 @dataclass
@@ -91,8 +105,14 @@ class Finding:
     message: str
     job: str | None = None
 
+    @property
+    def severity(self) -> str:
+        # `missing` is a real finding. Existing broad scopes are advisories: reported, never rewritten.
+        return "advisory" if self.code in ADVISORY_CODES else "finding"
+
     def as_dict(self) -> dict:
-        return {"file": self.file, "line": self.line, "code": self.code, "job": self.job, "message": self.message}
+        return {"file": self.file, "line": self.line, "code": self.code, "severity": self.severity,
+                "job": self.job, "message": self.message}
 
 
 def indent_of(line: str) -> int:
@@ -141,6 +161,8 @@ def parse_permissions_at(lines: list[str], idx: int, key_indent: int) -> Perms:
             p.kind = "map"
             for k, v in re.findall(r"([\w-]+)\s*:\s*([\w-]+)", val):
                 p.scopes[k] = v
+            if not p.scopes:
+                p.kind = "empty"
         else:
             p.kind = "expr"
         p.end = idx + 1
@@ -224,6 +246,7 @@ def find_jobs(lines: list[str], jobs_idx: int | None) -> list[Job]:
         child_indent = None
         perms = Perms()
         uses_reusable = False
+        uses_value = ""
         for j in range(start + 1, end):
             line = lines[j]
             if is_blank_or_comment(line):
@@ -241,9 +264,10 @@ def find_jobs(lines: list[str], jobs_idx: int | None) -> list[Job]:
                         perms = parse_permissions_at(lines, j, ci)
                     elif key == "uses":
                         uses_reusable = True
+                        uses_value = strip_comment(m.group("rest")).strip("'\"")
         jobs.append(Job(name=name, start=start, end=end, indent=ind,
                         perms=perms, text="".join(lines[start:end]),
-                        uses_reusable=uses_reusable))
+                        uses_reusable=uses_reusable, uses_value=uses_value))
     return jobs
 
 
@@ -305,14 +329,16 @@ def analyze(path: str, text: str) -> tuple[list[Finding], Perms, list[Job]]:
             return
         if p.kind == "write-all":
             findings.append(Finding(path, p.line + 1, "write-all",
-                                    "`permissions: write-all` grants write on every scope; use least privilege.", name))
+                                    "advisory: `permissions: write-all` grants write on every scope. Consider listing only the scopes needed (not changed by `fix`).", name))
             return
         if p.kind == "read-all":
             findings.append(Finding(path, p.line + 1, "read-all",
-                                    "`permissions: read-all` grants read on every scope; `contents: read` is enough for checkout.", name))
+                                    "advisory: `permissions: read-all` grants read on every scope; `contents: read` is usually enough (not changed by `fix`).", name))
             return
         if p.kind == "expr":
             return
+        if job is not None and job.uses_reusable:
+            return  # the called workflow may need what is declared; we cannot see inside it
         for scope, lvl in p.scopes.items():
             if scope not in SCOPES:
                 continue
@@ -320,7 +346,7 @@ def analyze(path: str, text: str) -> tuple[list[Finding], Perms, list[Job]]:
                 if needs.get(scope) == "write":
                     continue
                 findings.append(Finding(path, p.line + 1, "broad-write",
-                                        f"`{scope}: write` is granted but no step here clearly needs it.", name))
+                                        f"advisory: `{scope}: write` is declared but no step here is recognised as needing it. Verify before narrowing by hand (not changed by `fix`).", name))
 
     if top.present:
         # needs across all jobs (top-level applies to jobs without their own block)
@@ -328,6 +354,9 @@ def analyze(path: str, text: str) -> tuple[list[Finding], Perms, list[Job]]:
         for j in active_jobs:
             if j.perms.present:
                 continue
+            if j.uses_reusable:
+                all_needs = {sc: "write" for sc in SCOPES}  # cannot see inside the called workflow
+                break
             n, _ = detect_needs(j.text)
             for s, l in n.items():
                 if LEVELS[l] > LEVELS.get(all_needs.get(s, "none"), 0):
@@ -348,95 +377,119 @@ def fmt_block(indent: int, scopes: dict[str, str]) -> list[str]:
     return out
 
 
-def least_privilege_top(jobs: list[Job]) -> dict[str, str]:
-    return {"contents": "read"}
-
-
 def job_target(job: Job) -> dict[str, str]:
     needs, _ = detect_needs(job.text)
     target = {"contents": needs.get("contents", "read")}
-    for s, l in needs.items():
-        target[s] = l
+    for sc, lvl in needs.items():
+        target[sc] = lvl
     return target
 
 
-def fix(text: str) -> str:
+def _live_text(text: str) -> str:
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+
+def _job_unsafe_reason(job: Job, root: str | None, depth: int = 0) -> str | None:
+    """Why adding a top-level `contents: read` could narrow this job, or None if safe."""
+    if job.perms.present:
+        return None  # its own block always wins; we never touch it
+    if job.uses_reusable:
+        return _callee_unsafe_reason(job, root, depth)
+    needs, _ = detect_needs(job.text)
+    if any(l == "write" for l in needs.values()):
+        return None  # we will give this job an explicit block with the inferred scopes
+    if TOKEN_RE.search(_live_text(job.text)):
+        return (f"job `{job.name}` uses the GITHUB_TOKEN or `gh`, and I can't tell whether it needs more than "
+                "read access")
+    return None
+
+
+def _callee_unsafe_reason(job: Job, root: str | None, depth: int) -> str | None:
+    uses = job.uses_value
+    if not uses.startswith("./") or root is None or depth >= 3:
+        return (f"job `{job.name}` calls reusable workflow `{uses or '?'}`, whose permissions can't be "
+                "inspected, so a top-level `contents: read` could narrow it")
+    path = os.path.join(root, uses.split("@")[0][2:])
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return f"job `{job.name}` calls `{uses}`, which could not be read"
+    lines = text.splitlines(keepends=True)
+    top, jobs_idx, _ = find_top_level(lines)
+    if top.present and (top.kind in ("write-all", "expr") or any(v == "write" for v in top.scopes.values())):
+        return f"job `{job.name}` calls `{uses}`, which declares write permissions"
+    for cj in find_jobs(lines, jobs_idx):
+        if cj.perms.present and (cj.perms.kind in ("write-all", "expr") or any(v == "write" for v in cj.perms.scopes.values())):
+            return f"job `{job.name}` calls `{uses}`, whose job `{cj.name}` declares write permissions"
+        if cj.uses_reusable:
+            r = _callee_unsafe_reason(cj, root, depth + 1)
+            if r:
+                return f"job `{job.name}` calls `{uses}`: {r}"
+            continue
+        needs, _ = detect_needs(cj.text)
+        if any(l == "write" for l in needs.values()):
+            return f"job `{job.name}` calls `{uses}`, whose job `{cj.name}` needs write access"
+        if TOKEN_RE.search(_live_text(cj.text)):
+            return f"job `{job.name}` calls `{uses}`, whose job `{cj.name}` uses the GITHUB_TOKEN or `gh`"
+    return None
+
+
+def fix(text: str, path: str | None = None) -> tuple[str, list[str]]:
+    """Return (new_text, notes). Additive only: never removes or narrows declared permissions."""
     lines = text.splitlines(keepends=True)
     top, jobs_idx, _ = find_top_level(lines)
     jobs = find_jobs(lines, jobs_idx)
-
-    # Work bottom-up so earlier line indices stay valid: job blocks (later) first.
-    edits: list[tuple[int, int, list[str]]] = []  # (start, end, replacement)
-
-    # Determine job-level changes
-    for j in jobs:
-        target = job_target(j)
-        needs_extra = {k: v for k, v in target.items() if not (k == "contents" and v == "read")}
-        eff = effective(top, j)
-        if j.perms.present:
-            # Narrow or adjust the job block to target
-            if j.perms.kind in ("write-all", "read-all") or _differs(j.perms, target):
-                if j.perms.kind == "expr":
-                    continue
-                edits.append((j.perms.line, j.perms.end, fmt_block(_perm_indent(lines, j.perms), target)))
-        else:
-            if needs_extra:
-                # job needs write scopes not granted by top-level read
-                child_indent = _job_child_indent(lines, j)
-                insert_at = _job_insert_point(lines, j)
-                edits.append((insert_at, insert_at, fmt_block(child_indent, target)))
-
-    # Top-level
-    desired_top = {"contents": "read"}
+    notes: list[str] = []
     if top.present:
-        if top.kind != "expr" and (top.kind in ("write-all", "read-all") or _differs(top, desired_top)):
-            # keep nothing broader than read at top-level; writes move to jobs
-            edits.append((top.line, top.end, fmt_block(0, desired_top)))
-    else:
-        if jobs_idx is None:
-            # No active `jobs:` (e.g. a fully commented-out workflow, like
-            # nasa/bplib static-analysis.yml before #268). Append at the end.
-            block = []
-            if lines and lines[-1].strip() != "":
-                block.append("\n")
-            block += fmt_block(0, desired_top)
-            edits.append((len(lines), len(lines), block))
-        else:
-            # Insert directly above `jobs:` (before any comment lines attached to it).
-            # Keep exactly one blank line on each side.
-            insert_at = jobs_idx
-            while insert_at - 1 >= 0 and lines[insert_at - 1].strip().startswith("#"):
-                insert_at -= 1
-            # Swallow a run of blank lines just above the insertion point so the
-            # result has exactly one blank line before the permissions block.
-            run_start = insert_at
-            while run_start - 1 >= 0 and lines[run_start - 1].strip() == "":
-                run_start -= 1
-            block: list[str] = []
-            if run_start > 0:
-                block.append("\n")
-            block += fmt_block(0, desired_top)
-            if lines[insert_at].strip() != "":
-                block.append("\n")
-            edits.append((run_start, insert_at, block))
+        return text, notes  # nothing to add; whatever is declared stays exactly as written
 
-    # apply bottom-up; for equal starts, later-added first doesn't matter for non-overlapping
+    root = None
+    if path:
+        d = os.path.dirname(os.path.abspath(path))
+        if os.path.basename(d) == "workflows" and os.path.basename(os.path.dirname(d)) == ".github":
+            root = os.path.dirname(os.path.dirname(d))
+
+    desired_top = {"contents": "read"}
+    edits: list[tuple[int, int, list[str]]] = []
+
+    if jobs_idx is None:
+        # No active `jobs:` (for example a fully commented-out workflow): append the block at the end.
+        block: list[str] = []
+        if lines and lines[-1].strip() != "":
+            block.append("\n")
+        block += fmt_block(0, desired_top)
+        edits.append((len(lines), len(lines), block))
+    else:
+        reasons = [r for r in (_job_unsafe_reason(j, root) for j in jobs) if r]
+        if reasons:
+            notes.append("needs manual review, not changed: " + "; ".join(reasons))
+            return text, notes
+        for j in jobs:
+            if j.perms.present or j.uses_reusable:
+                continue
+            target = job_target(j)
+            if any(v == "write" for v in target.values()):
+                edits.append((j.start + 1, j.start + 1, fmt_block(_job_child_indent(lines, j), target)))
+        # Insert directly above `jobs:` (before comment lines attached to it), one blank line each side.
+        insert_at = jobs_idx
+        while insert_at - 1 >= 0 and lines[insert_at - 1].strip().startswith("#"):
+            insert_at -= 1
+        run_start = insert_at
+        while run_start - 1 >= 0 and lines[run_start - 1].strip() == "":
+            run_start -= 1
+        block = []
+        if run_start > 0:
+            block.append("\n")
+        block += fmt_block(0, desired_top)
+        if lines[insert_at].strip() != "":
+            block.append("\n")
+        edits.append((run_start, insert_at, block))
+
     edits.sort(key=lambda e: (e[0], e[1]), reverse=True)
     for start, end, repl in edits:
         lines[start:end] = repl
-    return "".join(lines)
-
-
-def _differs(p: Perms, target: dict[str, str]) -> bool:
-    if p.kind == "empty":
-        return bool(target)
-    if p.kind == "map":
-        return dict(p.scopes) != dict(target)
-    return True
-
-
-def _perm_indent(lines: list[str], p: Perms) -> int:
-    return indent_of(lines[p.line])
+    return "".join(lines), notes
 
 
 def _job_child_indent(lines: list[str], j: Job) -> int:
@@ -446,16 +499,14 @@ def _job_child_indent(lines: list[str], j: Job) -> int:
     return j.indent + 2
 
 
-def _job_insert_point(lines: list[str], j: Job) -> int:
-    # after the job key line (and any blank lines right after it)
-    return j.start + 1
-
-
 def workflow_files(root: str) -> list[str]:
     wf = os.path.join(root, ".github", "workflows")
     if os.path.isfile(root) and root.endswith((".yml", ".yaml")):
         return [root]
-    if not os.path.isdir(wf):
+    if os.path.isdir(root) and os.path.basename(os.path.normpath(root)) == "workflows":
+        # The workflows directory itself (e.g. the sub-action's default path .github/workflows).
+        wf = root
+    elif not os.path.isdir(wf):
         # A directory of workflow files (e.g. a fixtures folder) is scanned directly.
         if os.path.isdir(root) and not os.path.isdir(os.path.join(root, ".github")):
             wf = root
@@ -481,13 +532,14 @@ def main(argv: list[str] | None = None) -> int:
         description="Report or fix missing/overly broad GitHub Actions `permissions:` in .github/workflows. "
                     "Edits local files only; never pushes or opens pull requests.")
     ap.add_argument("mode", choices=["check", "diff", "fix"],
-                    help="check: report (exit 1 on findings); diff: print proposed fix; fix: write proposed fix locally")
+                    help="check: report (exit 1 on findings); diff: print proposed additions; fix: write them locally (additive only)")
     ap.add_argument("paths", nargs="*", default=["."],
                     help="repo root(s) or workflow file(s) (default: current directory)")
     ap.add_argument("--json", action="store_true", help="machine-readable findings (check mode)")
     ap.add_argument("--github", action="store_true",
                     help="emit GitHub Actions ::error annotations (automatic when GITHUB_ACTIONS=true)")
     ap.add_argument("--warn-only", action="store_true", help="check mode: annotate as warnings and exit 0")
+    ap.add_argument("--strict", action="store_true", help="check mode: advisories (broad existing scopes) also fail")
     args = ap.parse_args(argv)
 
     in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -504,19 +556,16 @@ def main(argv: list[str] | None = None) -> int:
 
     all_findings: list[Finding] = []
     changed: list[str] = []
+    skipped: list[tuple[str, str]] = []
     for f in files:
         with open(f, encoding="utf-8") as fh:
             text = fh.read()
         findings, _, _ = analyze(rel(f), text)
         all_findings.extend(findings)
         if args.mode in ("diff", "fix"):
-            new = fix(text)
-            # Re-run until stable (one pass should do it, but guard)
-            for _ in range(3):
-                again = fix(new)
-                if again == new:
-                    break
-                new = again
+            new, notes = fix(text, f)
+            for n in notes:
+                skipped.append((f, n))
             if new != text:
                 changed.append(f)
                 if args.mode == "diff":
@@ -528,6 +577,8 @@ def main(argv: list[str] | None = None) -> int:
                         fh.write(new)
 
     if args.mode == "check":
+        real = [x for x in all_findings if x.severity == "finding"]
+        advisories = [x for x in all_findings if x.severity == "advisory"]
         if args.json:
             print(json.dumps([x.as_dict() for x in all_findings], indent=2))
         else:
@@ -535,26 +586,32 @@ def main(argv: list[str] | None = None) -> int:
                 loc = f"{x.file}:{x.line}" + (f" (job {x.job})" if x.job else "")
                 print(f"{loc}: [{x.code}] {x.message}")
                 if annotate:
-                    level = "warning" if args.warn_only else "error"
+                    if x.severity == "advisory":
+                        level = "warning"
+                    else:
+                        level = "warning" if args.warn_only else "error"
                     job = f" (job {x.job})" if x.job else ""
                     print(f"::{level} file={x.file},line={x.line},title=permissions {x.code}::{x.message}{job}")
             if not all_findings:
                 print(f"harden-permissions: {len(files)} workflow file(s) checked, permissions look least-privilege.")
             else:
-                print(f"harden-permissions: {len(all_findings)} finding(s) in {len(files)} workflow file(s). "
-                      "Run `harden-permissions diff` to see the proposed fix.")
-        return 1 if all_findings and not args.warn_only else 0
+                print(f"harden-permissions: {len(real)} finding(s) and {len(advisories)} advisory note(s) in {len(files)} workflow file(s). "
+                      "Run `harden-permissions diff` to see the proposed additions (it never removes anything).")
+        failing = real + (advisories if args.strict else [])
+        return 1 if failing and not args.warn_only else 0
 
+    out = sys.stderr if args.mode == "diff" else sys.stdout
+    for f, n in skipped:
+        print(f"harden-permissions: skipped {rel(f)}: {n}", file=out)
     if args.mode == "diff":
         if not changed:
-            print("harden-permissions: nothing to change.", file=sys.stderr)
+            print("harden-permissions: nothing to add.", file=sys.stderr)
         return 0
 
-    # fix
     for f in changed:
-        print(f"harden-permissions: updated {rel(f)} (local file only; review with git diff)")
+        print(f"harden-permissions: updated {rel(f)} (additions only; local file; review with git diff)")
     if not changed:
-        print("harden-permissions: nothing to change.")
+        print("harden-permissions: nothing to add.")
     return 0
 
 
