@@ -1,0 +1,14 @@
+.zcc-venv/
+.venv/
+node_modules/
+vendor/
+obj/
+target/
+.build/
+.gradle/
+.bsp/
+*.user
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.bundle/

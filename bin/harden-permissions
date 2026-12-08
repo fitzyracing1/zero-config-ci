@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Standalone permissions-hardening CLI. See scripts/harden_permissions.py.
+#   harden-permissions check [path...]   report missing/broad permissions (exit 1 on findings)
+#   harden-permissions diff  [path...]   print the proposed least-privilege fix
+#   harden-permissions fix   [path...]   write the fix to local files (never pushes, never opens PRs)
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 "$here/../scripts/harden_permissions.py" "$@"
