@@ -1,7 +1,0 @@
-pyproject.toml
-sample_python/__init__.py
-sample_python.egg-info/PKG-INFO
-sample_python.egg-info/SOURCES.txt
-sample_python.egg-info/dependency_links.txt
-sample_python.egg-info/top_level.txt
-tests/test_add.py
